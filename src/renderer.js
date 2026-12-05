@@ -1011,6 +1011,8 @@ function preferConversationLabel(existing, incoming, provider) {
 }
 
 function ensureConversation(target, label = target, kind = target.startsWith('#') ? 'channel' : 'dm', metadata = {}) {
+  // TAGGY-3571: a user-chosen channel name wins over whatever label the caller passes.
+  if (kind !== 'llm' && typeof channelLabelOverride === 'function') label = channelLabelOverride(target) || label;
   if (!conversations.has(target)) {
     conversations.set(target, { target, label, kind, events: [], unread: 0, updatedAt: 0, sortAt: 0, ...metadata });
   } else if (metadata && Object.keys(metadata).length) {
@@ -1111,6 +1113,8 @@ function openDirectMessage(nick) {
 
 function addEvent(kind, data) {
   const target = data.target || activeTarget || config.channel;
+  // A channel removed from the list (TAGGY-3571) stays gone, including its own "Parted" echo.
+  if (!conversations.has(target) && isChannelHidden(target)) return;
   const existing = conversations.get(target);
   const conversation = ensureConversation(target, existing?.label || target, existing?.kind || (target.startsWith('#') ? 'channel' : 'dm'));
   conversation.events.push({ kind, data: { ...data, target } });
@@ -1808,6 +1812,7 @@ async function ensureTaggyTaskChannel(task, options = {}) {
     rendererLog('error', 'Taggy task has no usable IRC channel name', { taskId: task?.id || '' });
     return '';
   }
+  if (isChannelHidden(channel)) return ''; // the user deleted this channel from the list
 
   ensureConversation(channel, channel, 'channel', {
     taskId: task?.id,
@@ -2097,6 +2102,187 @@ function toggleConversationPin(target) {
   renderConversationsNow();
 }
 
+// Channel rename / delete (TAGGY-3571). IRC has no way to rename a channel on the server,
+// so a rename is a display name kept per browser, like pins. Delete leaves the channel
+// (PART) and keeps it out of the list - including the Taggy task sync - until the user
+// /join's it again. Deleting a DM only removes it from the list; a new message brings it back.
+const CHANNEL_LABELS_STORAGE = 'subjective-channel-labels';
+const HIDDEN_CHANNELS_STORAGE = 'subjective-hidden-channels';
+
+function loadStoredJson(key, fallback) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || 'null');
+    return saved && typeof saved === 'object' ? saved : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveStoredJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Storage unavailable: the change still applies for this session.
+  }
+}
+
+const channelLabels = loadStoredJson(CHANNEL_LABELS_STORAGE, {});
+const hiddenChannels = new Set(
+  [].concat(loadStoredJson(HIDDEN_CHANNELS_STORAGE, [])).filter((item) => typeof item === 'string')
+);
+
+function channelKey(target) {
+  return String(target || '').toLowerCase();
+}
+
+function channelLabelOverride(target) {
+  const label = channelLabels[channelKey(target)];
+  return typeof label === 'string' && label ? label : '';
+}
+
+function isChannelHidden(target) {
+  return hiddenChannels.has(channelKey(target));
+}
+
+function unhideChannel(target) {
+  if (!hiddenChannels.delete(channelKey(target))) return;
+  saveStoredJson(HIDDEN_CHANNELS_STORAGE, [...hiddenChannels]);
+}
+
+function isDefaultChannel(target) {
+  return Boolean(config?.channel) && channelKey(target) === channelKey(config.channel);
+}
+
+function renameChannel(target, name) {
+  const conversation = conversations.get(target);
+  if (!conversation || conversation.kind === 'llm') return { ok: false, error: 'Not a channel.' };
+  const clean = String(name || '').trim().slice(0, 200);
+  if (!clean) return { ok: false, error: 'Name cannot be empty.' };
+  // Renaming back to the real channel name just drops the override.
+  if (clean.replace(/^#/, '').toLowerCase() === String(target).replace(/^#/, '').toLowerCase()) {
+    delete channelLabels[channelKey(target)];
+    conversation.label = target;
+  } else {
+    channelLabels[channelKey(target)] = clean;
+    conversation.label = clean;
+  }
+  saveStoredJson(CHANNEL_LABELS_STORAGE, channelLabels);
+  if (target === activeTarget && typeof topChannel !== 'undefined' && topChannel) {
+    topChannel.textContent = conversation.label;
+    topChannel.title = conversation.label;
+  }
+  renderConversationsNow();
+  return { ok: true, label: conversation.label };
+}
+
+async function deleteChannel(target, options = {}) {
+  const conversation = conversations.get(target);
+  if (!conversation || conversation.kind === 'llm') return { ok: false, error: 'Not a channel.' };
+  if (isDefaultChannel(target)) return { ok: false, error: 'The default channel cannot be deleted.' };
+  const label = conversation.label.replace(/^#/, '');
+  const confirmFn = options.confirm || ((text) => window.confirm(text));
+  const question = conversation.kind === 'channel'
+    ? `Delete #${label.replace(/^#/, '')} from your channel list? You will leave the channel; /join it to bring it back.`
+    : `Remove the conversation with ${label} from your list?`;
+  if (!confirmFn(question)) return { ok: false, cancelled: true };
+
+  // Hide and drop the row first, so the "Parted" echo cannot re-create it.
+  if (conversation.kind === 'channel') {
+    hiddenChannels.add(channelKey(target));
+    saveStoredJson(HIDDEN_CHANNELS_STORAGE, [...hiddenChannels]);
+    if (typeof joinedTaskChannels !== 'undefined') joinedTaskChannels.delete(channelKey(target));
+  }
+  conversations.delete(target);
+  if (pinnedConversations.delete(target)) saveStoredJson(PINNED_CONVERSATIONS_STORAGE, [...pinnedConversations]);
+  if (Array.isArray(frameTargets) && frameTargets.includes(target)) {
+    for (let index = 0; index < frameTargets.length; index += 1) {
+      if (frameTargets[index] === target) frameTargets[index] = '';
+    }
+    if (typeof persistChatFrames === 'function') persistChatFrames();
+    if (typeof renderVisibleFrameTranscripts === 'function') renderVisibleFrameTranscripts();
+  }
+  if (target === activeTarget && config?.channel) setActiveTarget(config.channel);
+  else renderConversationsNow();
+
+  if (conversation.kind === 'channel' && window.subjectiveChat?.executeCommand) {
+    try {
+      const result = await window.subjectiveChat.executeCommand(`/part ${target}`, target);
+      if (!result?.ok && typeof rendererLog === 'function') {
+        rendererLog('error', 'Could not part deleted channel', { target });
+      }
+    } catch (error) {
+      if (typeof rendererLog === 'function') rendererLog('error', 'Could not part deleted channel', { target, message: error.message });
+    }
+  }
+  if (typeof rendererLog === 'function') rendererLog('info', 'Channel deleted from list', { target, kind: conversation.kind });
+  return { ok: true };
+}
+
+let channelContextMenu = null;
+
+function closeChannelContextMenu() {
+  if (!channelContextMenu) return;
+  channelContextMenu.remove();
+  channelContextMenu = null;
+  document.removeEventListener('mousedown', onChannelMenuOutside, true);
+  document.removeEventListener('keydown', onChannelMenuKeydown, true);
+  window.removeEventListener?.('blur', closeChannelContextMenu);
+}
+
+function onChannelMenuOutside(event) {
+  if (channelContextMenu && !channelContextMenu.contains(event.target)) closeChannelContextMenu();
+}
+
+function onChannelMenuKeydown(event) {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeChannelContextMenu();
+  }
+}
+
+function showChannelContextMenu(target, x, y) {
+  closeChannelContextMenu();
+  const conversation = conversations.get(target);
+  if (!conversation || conversation.kind === 'llm') return null;
+  const menu = document.createElement('div');
+  menu.className = 'channel-context-menu';
+  menu.setAttribute('role', 'menu');
+  menu.dataset.target = target;
+  const item = (action, label, onClick, disabled = false, title = '') => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `channel-context-menu-item${action === 'delete' ? ' is-danger' : ''}`;
+    button.dataset.action = action;
+    button.setAttribute('role', 'menuitem');
+    button.textContent = label;
+    button.disabled = disabled;
+    if (title) button.title = title;
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      closeChannelContextMenu();
+      onClick();
+    });
+    return button;
+  };
+  const noun = conversation.kind === 'channel' ? 'channel' : 'conversation';
+  menu.appendChild(item('rename', 'Rename…', () => beginRenameConversation(target)));
+  const locked = isDefaultChannel(target);
+  menu.appendChild(item('delete', `Delete ${noun}…`, () => deleteChannel(target), locked,
+    locked ? 'The default channel cannot be deleted' : ''));
+  menu.style.left = `${Number(x) || 0}px`;
+  menu.style.top = `${Number(y) || 0}px`;
+  document.body.appendChild(menu);
+  channelContextMenu = menu;
+  const rect = menu.getBoundingClientRect();
+  if (rect.right > window.innerWidth) menu.style.left = `${Math.max(0, window.innerWidth - rect.width - 8)}px`;
+  if (rect.bottom > window.innerHeight) menu.style.top = `${Math.max(0, window.innerHeight - rect.height - 8)}px`;
+  document.addEventListener('mousedown', onChannelMenuOutside, true);
+  document.addEventListener('keydown', onChannelMenuKeydown, true);
+  window.addEventListener?.('blur', closeChannelContextMenu);
+  menu.querySelector('button:not(:disabled)')?.focus();
+  return menu;
+}
+
 // Channel activity (TAGGY-3533): a ring spins left of a conversation's name while an
 // agent is working in it (LLM busy) or messages arrived in the last ACTIVITY_WINDOW_MS.
 // Replayed backlog carries old timestamps, so it never lights the ring.
@@ -2258,11 +2444,17 @@ function renderConversationsNow() {
         event.preventDefault();
         window.subjectiveChat.showConversationContextMenu(conversation.target, event.clientX, event.clientY);
       });
-      row.addEventListener('dblclick', (event) => {
+    } else {
+      // TAGGY-3571: IRC channels/DMs get a Rename / Delete menu on right-click.
+      row.addEventListener('contextmenu', (event) => {
         event.preventDefault();
-        beginRenameConversation(conversation.target);
+        showChannelContextMenu(conversation.target, event.clientX, event.clientY);
       });
     }
+    row.addEventListener('dblclick', (event) => {
+      event.preventDefault();
+      beginRenameConversation(conversation.target);
+    });
     body.appendChild(row);
   }
   table.appendChild(body);
@@ -2272,9 +2464,10 @@ function renderConversationsNow() {
 // Inline chat rename: swap the label for a text field in place. Triggered by double-click
 // on a chat row or the "Rename…" context-menu entry (which arrives as an app event).
 function beginRenameConversation(target) {
-  if (!window.subjectiveChat.renameLlmConversation) return;
   const conversation = conversations.get(target);
-  if (!conversation || conversation.kind !== 'llm') return;
+  if (!conversation) return;
+  const isLlm = conversation.kind === 'llm';
+  if (isLlm && !window.subjectiveChat.renameLlmConversation) return;
   const row = conversationList.querySelector(`.conversation-row[data-target="${CSS.escape(target)}"]`);
   if (!row) return;
   const labelSpan = row.querySelector('.conversation-label');
@@ -2303,7 +2496,9 @@ function beginRenameConversation(target) {
       renderConversations();
       return;
     }
-    const result = await window.subjectiveChat.renameLlmConversation(target, name);
+    const result = isLlm
+      ? await window.subjectiveChat.renameLlmConversation(target, name)
+      : renameChannel(target, name);
     // On success the label is applied via the 'llm-conversation-renamed' event; either way
     // re-render to drop the inline input and restore the row.
     if (!result?.ok) {
@@ -2562,6 +2757,9 @@ async function sendTextMessages(text, targetOverride) {
     rendererLog('info', 'Composer submit', { target: sendTarget, length: outgoing.length });
     try {
       if (isSlashCommand(text) && !(isLlm && outgoing.includes('\n'))) {
+        // Explicitly re-joining a channel deleted from the list brings it back.
+        const rejoin = outgoing.match(/^\/join\s+(#\S+)/i);
+        if (rejoin) unhideChannel(rejoin[1]);
         const result = await window.subjectiveChat.executeCommand(outgoing, activeTarget);
         if (result?.focusTarget) setActiveTarget(result.focusTarget);
         if (!result?.ok) addEvent('system', { target: activeTarget, text: 'Command was not accepted.' });
