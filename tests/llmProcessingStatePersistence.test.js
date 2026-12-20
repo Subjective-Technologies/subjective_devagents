@@ -4,7 +4,33 @@
  * Tests that LLM processing status (busy, progress, thoughts) survives page reload.
  */
 
-const { describe, it, expect, beforeEach, afterEach } = require('@jest/globals');
+// The suite runs under `node --test` (see package.json); Jest is not a
+// dependency, so provide the small subset of its API these tests use.
+const { describe, it, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+
+const jest = {
+  fn(impl = () => undefined) {
+    const mock = (...args) => { mock.calls.push(args); return impl(...args); };
+    mock.calls = [];
+    return mock;
+  }
+};
+
+function expect(actual) {
+  const matchers = {
+    toBe: (expected) => assert.strictEqual(actual, expected),
+    toEqual: (expected) => assert.deepStrictEqual(actual, expected),
+    toBeDefined: () => assert.notStrictEqual(actual, undefined),
+    toBeUndefined: () => assert.strictEqual(actual, undefined),
+    toBeNull: () => assert.strictEqual(actual, null),
+    toHaveBeenCalled: () => assert.ok(actual.calls.length > 0, 'expected mock to have been called')
+  };
+  matchers.not = {
+    toBeNull: () => assert.notStrictEqual(actual, null)
+  };
+  return matchers;
+}
 
 describe('LLM Processing State Persistence', () => {
   const LLM_PROCESSING_STATE_STORAGE = 'subjective-llm-processing-state';
